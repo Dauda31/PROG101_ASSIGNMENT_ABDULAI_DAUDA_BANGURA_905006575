@@ -1,0 +1,137 @@
+PROGRAM FloodWatchSL
+// Community Flood Early Warning System for Freetown, Sierra Leone
+
+CONSTANTS
+  RAIN_WATCH = 30          // mm of rain in the last 3 hours
+  RAIN_WARNING = 60
+  RIVER_WATCH = 150        // river level in cm above gauge zero
+  RIVER_WARNING = 250
+  REPORT_LIMIT = 3         // verified community reports in the last 60 minutes
+  MAX_RETRIES = 3          // SMS attempts per subscriber
+  CYCLE_MINUTES = 15       // wait between monitoring cycles
+  MAX_RAIN_VALID = 400     // sensor sanity limits
+  MAX_RIVER_VALID = 1000
+END CONSTANTS
+
+VARIABLES
+  zoneList : ARRAY of Zone     // Zone = (zoneID : Integer, zoneName : String)
+  rain, river : Real
+  reports, sent, failed : Integer
+  level, msg : String
+  systemRunning, valid : Boolean
+END VARIABLES
+
+MODULE Main()
+  CALL Initialise()
+  systemRunning = TRUE
+  WHILE systemRunning = TRUE DO
+    FOR EACH zone IN zoneList DO
+      CALL ProcessZone(zone)
+    END FOR
+    WAIT CYCLE_MINUTES minutes
+    systemRunning = CheckSystemStatus()
+  END WHILE
+END MODULE
+
+MODULE Initialise()
+  zoneList = LoadZones()       // Kroo Bay, Susan's Bay, Regent, Kissy Brook
+  OPEN log file
+END MODULE
+
+MODULE ProcessZone(zone)
+  sent = 0
+  failed = 0
+  rain, river = ReadSensorData(zone.zoneID)
+  valid = ValidateReading(rain, river)
+  IF valid = FALSE THEN
+    LogEvent(zone.zoneName, "Invalid reading")
+    RETURN
+  END IF
+  reports = CountCommunityReports(zone.zoneID)
+  level = ClassifyRisk(rain, river, reports)
+  IF level <> "GREEN" THEN
+    msg = BuildAlertMessage(level, zone.zoneName)
+    sent, failed = SendAlerts(level, zone.zoneID, msg)
+  END IF
+  DISPLAY zone.zoneName, level, rain, river, sent, failed
+  LogEvent(zone.zoneName, level, rain, river, reports)
+END MODULE
+
+FUNCTION ValidateReading(rain, river) RETURNS Boolean
+  rainOK = (rain >= 0) AND (rain <= MAX_RAIN_VALID)
+  riverOK = (river >= 0) AND (river <= MAX_RIVER_VALID)
+  RETURN rainOK AND riverOK
+END FUNCTION
+
+FUNCTION CountCommunityReports(zoneID) RETURNS Integer
+  count = 0
+  FOR EACH report IN GetRecentReports(zoneID, 60) DO
+    IF report.verified = TRUE THEN     // confirmed by a trained volunteer
+      count = count + 1
+    END IF
+  END FOR
+  RETURN count
+END FUNCTION
+
+FUNCTION ClassifyRisk(rain, river, reports) RETURNS String
+  rainHigh = (rain >= RAIN_WARNING)
+  rainMed = (rain >= RAIN_WATCH)
+  riverHigh = (river >= RIVER_WARNING)
+  riverMed = (river >= RIVER_WATCH)
+  manyReports = (reports >= REPORT_LIMIT)
+  IF (rainHigh AND riverHigh) OR (riverHigh AND manyReports) THEN
+    RETURN "RED"
+  ELSE IF rainHigh OR riverHigh OR (rainMed AND riverMed) THEN
+    RETURN "ORANGE"
+  ELSE IF rainMed OR riverMed OR manyReports THEN
+    RETURN "YELLOW"
+  ELSE
+    RETURN "GREEN"
+  END IF
+END FUNCTION
+
+FUNCTION BuildAlertMessage(level, zoneName) RETURNS String
+  SELECT CASE level
+    CASE "RED"
+      RETURN "RED ALERT: Severe flood risk in " + zoneName + ". Move to higher ground NOW. Follow NDMA and local leaders."
+    CASE "ORANGE"
+      RETURN "ORANGE WARNING: Flooding likely in " + zoneName + ". Prepare to leave. Move valuables up."
+    CASE "YELLOW"
+      RETURN "YELLOW WATCH: Heavy rain or high river in " + zoneName + ". Stay alert."
+  END SELECT
+END FUNCTION
+
+FUNCTION SendAlerts(level, zoneID, msg) RETURNS (Integer, Integer)
+  list = GetSubscribers(zoneID)
+  sent = 0
+  failed = 0
+  FOR i = 1 TO LENGTH(list) DO
+    attempt = 1
+    delivered = FALSE
+    WHILE (attempt <= MAX_RETRIES) AND (delivered = FALSE) DO
+      delivered = SendSMS(list[i].phone, msg)
+      attempt = attempt + 1
+    END WHILE
+    IF delivered = TRUE THEN
+      sent = sent + 1
+    ELSE
+      failed = failed + 1
+    END IF
+  END FOR
+  IF level = "RED" THEN
+    NotifyAuthorities(zoneID, msg)     // district disaster office
+  END IF
+  LogEvent(zoneID, sent, failed)
+  RETURN sent, failed
+END FUNCTION
+
+MODULE SubmitCommunityReport(zoneID, phone, text)
+  IF phone IS registered volunteer OR text CONTAINS "FLOOD" THEN
+    SaveReport(zoneID, phone, text, verified = IsVolunteer(phone))
+    SendSMS(phone, "Report received. Stay safe.")
+  ELSE
+    SendSMS(phone, "Format: FLOOD <zone name>")
+  END IF
+END MODULE
+
+END PROGRAM
